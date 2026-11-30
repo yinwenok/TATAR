@@ -24,7 +24,13 @@
 !src/eval/eval_uni_iqa_iaa.sh
 
 # =========================
-# 3) 保留 src/open-r1-multimodal 下所有文件
+# 3) 保留 README 使用的图片资源
+# =========================
+!assets/
+!assets/**
+
+# =========================
+# 4) 保留 src/open-r1-multimodal 下所有文件
 # =========================
 !src/open-r1-multimodal/
 !src/open-r1-multimodal/**

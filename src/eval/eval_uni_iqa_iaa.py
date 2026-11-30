@@ -18,6 +18,11 @@ What this final version changes (without changing your desired SFT output with <
 4) Add optional --wait_timeout / --poll_interval for rank0 rendezvous.
 
 NOTE: This is an eval script; file-based sync is robust and does not depend on NCCL comm setup.
+
+Score handling: model predictions are taken raw on the 0-100 scale (no value-
+dependent rescaling), ground-truth scores use a fixed per-dataset scale, SRCC
+uses average ranks for ties, and each run records the evaluated manifest plus
+raw predictions (JSONL) and coverage statistics (metrics JSON).
 """
 
 import os
@@ -104,6 +109,7 @@ DATASETS = {
         task="iqa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="0-100",
     ),
     "KADID": dict(
         name="KADID",
@@ -112,6 +118,13 @@ DATASETS = {
         task="iqa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="1-5",
+        # The paper evaluates the complete KADID-10k: 10,125 images from 81
+        # reference images.  The checked-in manifest contains only 16 refs;
+        # pass --json_path with a full manifest to reproduce Table I.
+        expected_refs=81,
+        expected_total=10125,
+        ref_regex=r"^([A-Za-z]\d+)_",
     ),
     "PIPAL": dict(
         name="PIPAL",
@@ -120,6 +133,7 @@ DATASETS = {
         task="iqa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="1-5",
     ),
     "SPAQ": dict(
         name="SPAQ",
@@ -128,6 +142,7 @@ DATASETS = {
         task="iqa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="0-100",
     ),
     # IAA datasets
     "ArtiMuse": dict(
@@ -137,6 +152,7 @@ DATASETS = {
         task="iaa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="1-10",
     ),
     "AVA": dict(
         name="AVA",
@@ -145,6 +161,7 @@ DATASETS = {
         task="iaa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="1-10",
     ),
     "FLICKR-AES": dict(
         name="FLICKR-AES",
@@ -153,6 +170,7 @@ DATASETS = {
         task="iaa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="0-1",
     ),
     "TAD66K": dict(
         name="TAD66K",
@@ -161,6 +179,7 @@ DATASETS = {
         task="iaa_score",
         img_key="image",
         gt_key="gt_score",
+        gt_scale="1-10",
     ),
 }
 
@@ -169,10 +188,11 @@ DATASETS = {
 # =============================================================================
 SYSTEM_PROMPT = (
     "A conversation between User and Assistant. The user asks a question, and the Assistant solves it.\n"
-    "The Assistant may include optional reasoning inside <think>...</think> (it may be brief or empty).\n"
+    "The Assistant reasons inside <think>...</think> before answering "
+    "(briefly for quality questions, in detail for aesthetic ones).\n"
     "The final answer MUST be provided inside <answer>...</answer>.\n"
     "Inside <answer>, output ONLY a single numeric rating (a float), with no extra text.\n"
-    "If <think> is present, it must appear before <answer>."
+    "The <think> field must appear before <answer>."
 )
 
 IQA_QUESTION_PROMPT = (
@@ -180,7 +200,7 @@ IQA_QUESTION_PROMPT = (
     "What is your overall rating on the quality of the given picture?\n"
     "The rating should be a float between 0 and 100, rounded to two decimal places, "
     "with 0 representing very poor quality and 100 representing excellent quality.\n"
-    "You may answer directly without detailed reasoning.\n"
+    "Keep the reasoning brief and grounded in visible distortions.\n"
     "In <answer>, output ONLY the numeric score (e.g., 73.42)."
 )
 
@@ -205,38 +225,50 @@ def build_messages(task: str) -> List[Dict[str, Any]]:
 # =============================================================================
 # GT / Pred mapping (same as training)
 # =============================================================================
-def gt_to_100(task: str, gt):
+GT_SCALES = ("0-100", "0-1", "1-5", "1-10")
+
+
+def _clamp_100(x: float) -> float:
+    return max(0.0, min(100.0, float(x)))
+
+
+def gt_to_100(gt, scale: str = None):
+    """Map a raw ground-truth score to the common 0-100 scale.
+
+    The scale is fixed per benchmark (see DATASETS) instead of being guessed
+    from the value.  The old value-range heuristic was ambiguous for IAA
+    (ArtiMuse/AVA/TAD66K use 1-10 while Flickr-AES uses 0-1) and silently
+    rescaled Flickr-AES by 10x.
+    """
     if gt is None:
         return None
     try:
         x = float(gt)
     except Exception:
         return None
+    if not np.isfinite(x):
+        return None
 
-    if task == "iqa_score":
-        if 0.0 <= x <= 1.0:
-            return x * 100.0
-        if 1.0 <= x <= 5.0:
-            return (x - 1.0) / 4.0 * 100.0
-        return max(0.0, min(100.0, x))
-
-    if task == "iaa_score":
-        if 0.0 <= x <= 10.0:
-            return x * 10.0
-        return max(0.0, min(100.0, x))
-
-    return None
+    if scale == "0-100" or scale is None:
+        return _clamp_100(x)
+    if scale == "0-1":
+        return _clamp_100(x * 100.0)
+    if scale == "1-5":
+        return _clamp_100((x - 1.0) / 4.0 * 100.0)
+    if scale == "1-10":
+        return _clamp_100(x * 10.0)
+    raise ValueError(f"Unknown gt_scale {scale!r}; expected one of {GT_SCALES}")
 
 
-def pred_to_100(task: str, pred: float) -> float:
-    x = float(pred)
-    if 0.0 <= x <= 1.0:
-        return x * 100.0
-    if task == "iqa_score" and 1.0 <= x <= 5.0:
-        return (x - 1.0) / 4.0 * 100.0
-    if task == "iaa_score" and 0.0 <= x <= 10.0:
-        return x * 10.0
-    return max(0.0, min(100.0, x))
+def pred_to_100(pred: float) -> float:
+    """Return the model prediction on 0-100, clamped.
+
+    Both the training and evaluation prompts require a score on 0-100, so no
+    value-dependent rescaling is applied.  The previous heuristic multiplied
+    any prediction in 0-10 by 10 (e.g. 9 -> 90) while leaving 11 unchanged,
+    which reverses the ranking of legal predictions and corrupts SRCC/PLCC.
+    """
+    return _clamp_100(pred)
 
 
 # =============================================================================
@@ -284,9 +316,34 @@ def pearsonr(x, y):
 
 
 def spearmanr(x, y):
-    rx = np.argsort(np.argsort(x))
-    ry = np.argsort(np.argsort(y))
+    """Spearman rank correlation with average ranks for ties.
+
+    ``np.argsort(np.argsort(x))`` (the previous implementation) breaks ties by
+    their position in the input, which biases SRCC whenever predictions or
+    ground-truth scores repeat.  Model scores are rounded to two decimals, so
+    ties are common; average ranks are the standard treatment.
+    """
+    rx = average_ranks(x)
+    ry = average_ranks(y)
     return pearsonr(rx.astype(np.float64), ry.astype(np.float64))
+
+
+def average_ranks(values):
+    """1-based ranks, with tied values sharing their average rank."""
+    values = np.asarray(values)
+    n = len(values)
+    order = np.argsort(values, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    sorted_values = values[order]
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_values[j] == sorted_values[i]:
+            j += 1
+        # positions i..j-1 are tied; their average 1-based rank is (i+1+j)/2
+        ranks[order[i:j]] = (i + 1 + j) / 2.0
+        i = j
+    return ranks
 
 
 # =============================================================================
@@ -299,7 +356,7 @@ class UniEvalDataset(Dataset):
     Also exposes a per-sample "cost" proxy for balancing (file size in bytes).
     """
 
-    def __init__(self, json_path, img_root, task, img_key, gt_key):
+    def __init__(self, json_path, img_root, task, img_key, gt_key, gt_scale="0-100"):
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
@@ -308,6 +365,7 @@ class UniEvalDataset(Dataset):
         self.task = task
         self.img_key = img_key
         self.gt_key = gt_key
+        self.gt_scale = gt_scale
 
         self.valid_indices = self._build_valid_indices()
         self._costs = self._build_costs()  # aligned with valid_indices
@@ -321,7 +379,7 @@ class UniEvalDataset(Dataset):
         valid = []
         for i, ex in enumerate(self.data):
             rel = ex.get(self.img_key)
-            gt = gt_to_100(self.task, ex.get(self.gt_key))
+            gt = gt_to_100(ex.get(self.gt_key), self.gt_scale)
             if rel is None or gt is None:
                 continue
             img_path = self._resolve_path(rel)
@@ -349,7 +407,7 @@ class UniEvalDataset(Dataset):
         ex = self.data[idx]
 
         rel = ex.get(self.img_key)
-        gt = gt_to_100(self.task, ex.get(self.gt_key))
+        gt = gt_to_100(ex.get(self.gt_key), self.gt_scale)
 
         if rel is None or gt is None:
             return {"bad": True}
@@ -366,8 +424,10 @@ class UniEvalDataset(Dataset):
         return {
             "bad": False,
             "idx": idx,  # original index in json (stable merge key)
-            "image": img,
+            "image": img,  # PIL image used by the collator
+            "image_name": rel,  # manifest entry, written to the raw prediction record
             "image_path": img_path,
+            "gt_raw": ex.get(self.gt_key),
             "gt_100": gt,
         }
 
@@ -449,6 +509,7 @@ def run_rank(args, cfg) -> str:
         cfg["task"],
         cfg["img_key"],
         cfg["gt_key"],
+        cfg.get("gt_scale", "0-100"),
     )
 
     # Balanced sampler to reduce rank skew (the real fix)
@@ -520,7 +581,7 @@ def run_rank(args, cfg) -> str:
 
                 pred100 = None
                 if pred is not None and np.isfinite(pred):
-                    pred100 = float(pred_to_100(cfg["task"], pred))
+                    pred100 = float(pred_to_100(pred))
 
                 if args.rank == 0 and debug_left > 0:
                     tqdm.write("---- completion (rank0 debug) ----")
@@ -533,10 +594,13 @@ def run_rank(args, cfg) -> str:
                     json.dumps(
                         {
                             "idx": b["idx"],
+                            "image": b.get("image_name"),
                             "image_path": b["image_path"],
+                            "gt_raw": b.get("gt_raw"),
                             "gt_100": b["gt_100"],
+                            "pred_raw": pred,
                             "pred_100": pred100,
-                            "comp":comp,
+                            "comp": comp,
                         },
                         ensure_ascii=False,
                     )
@@ -596,9 +660,67 @@ def merge_and_score(args, cfg):
     y_true = np.array(y_true, dtype=np.float64)
     y_pred = np.array(y_pred, dtype=np.float64)
 
+    n_records = len(recs)
+    n_scored = int(len(y_true))
+    n_unparsed = n_records - n_scored
+
+    # Evaluate the manifest that was actually run, and check whether it is the
+    # full test set.  KADID in particular is only complete with 81 references;
+    # the checked-in manifest has 16 and therefore cannot reproduce Table I.
+    try:
+        with open(cfg["json_path"], "r", encoding="utf-8") as f:
+            n_json = len(json.load(f))
+    except Exception:
+        n_json = None
+
+    n_refs = None
+    ref_regex = cfg.get("ref_regex")
+    if ref_regex:
+        refs = set()
+        for rec in recs.values():
+            name = os.path.basename(str(rec.get("image") or ""))
+            match = re.search(ref_regex, name)
+            if match:
+                refs.add(match.group(1))
+        n_refs = len(refs)
+
+    expected_refs = cfg.get("expected_refs")
+    expected_total = cfg.get("expected_total")
+    coverage_ok = True
+    if expected_refs is not None and n_refs is not None and n_refs < expected_refs:
+        coverage_ok = False
+        print(
+            f"[WARN] {cfg['name']}: evaluated {n_refs} reference images, but the "
+            f"paper reports {expected_refs} ({expected_total} images). "
+            "Pass --json_path/--img_root with the full manifest to reproduce Table I."
+        )
+    if expected_total is not None and n_json is not None and n_json < expected_total:
+        coverage_ok = False
+        print(
+            f"[WARN] {cfg['name']}: manifest has {n_json} entries, the paper's "
+            f"full test set has {expected_total}."
+        )
+    if not coverage_ok and args.strict_coverage:
+        raise SystemExit(
+            f"{cfg['name']}: incomplete evaluation manifest; aborting because "
+            "--strict_coverage was set."
+        )
+
     metrics = {
         "dataset": cfg["name"],
-        "valid": int(len(y_true)),
+        "json_path": cfg["json_path"],
+        "img_root": cfg["img_root"],
+        "gt_scale": cfg.get("gt_scale", "0-100"),
+        "pred_scale": "0-100 (raw model output, clamped)",
+        "n_json": n_json,
+        "n_records": n_records,
+        "valid": n_scored,
+        "n_scored": n_scored,
+        "n_unparsed": n_unparsed,
+        "n_refs": n_refs,
+        "expected_refs": expected_refs,
+        "expected_total": expected_total,
+        "coverage_ok": coverage_ok,
         "SRCC": spearmanr(y_true, y_pred) if len(y_true) >= 3 else float("nan"),
         "PLCC": pearsonr(y_true, y_pred) if len(y_true) >= 3 else float("nan"),
     }
@@ -622,8 +744,18 @@ def main():
     parser.add_argument("--model_path", required=True)
     parser.add_argument("--dataset", required=True, choices=sorted(list(DATASETS.keys())))
     parser.add_argument("--batch_size", type=int, default=1)
-    parser.add_argument("--max_new_tokens", type=int, default=256)
+    parser.add_argument("--max_new_tokens", type=int, default=2048)
     parser.add_argument("--out_dir", default="results/qwen_vr_eval")
+
+    # full-manifest overrides (e.g. complete KADID-10k instead of the 2k subset)
+    parser.add_argument("--json_path", default=None, help="Override the benchmark manifest path")
+    parser.add_argument("--img_root", default=None, help="Override the image root")
+    parser.add_argument("--gt_scale", default=None, choices=GT_SCALES, help="Override the GT score scale")
+    parser.add_argument(
+        "--strict_coverage",
+        action="store_true",
+        help="Abort when the manifest covers fewer images/references than the paper's test set",
+    )
 
     # align training pixels
     parser.add_argument("--max_pixels", type=int, default=1572864)
@@ -664,7 +796,13 @@ def main():
             world_size=args.world_size,
         )
 
-    cfg = DATASETS[args.dataset]
+    cfg = dict(DATASETS[args.dataset])
+    if args.json_path:
+        cfg["json_path"] = args.json_path
+    if args.img_root is not None:
+        cfg["img_root"] = args.img_root
+    if args.gt_scale:
+        cfg["gt_scale"] = args.gt_scale
 
     # run eval per rank
     run_rank(args, cfg)
