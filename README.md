@@ -262,6 +262,7 @@ IAA, deliberative mode (ArtiMuse-10K, ground truth 31.4; abbreviated with [...])
 - KADID-10k and PIPAL are evaluated on their full sets without reference images, AVA on its standard 19,930-image test set, and Flickr-AES with the mean score across raters.
 - Metrics: SRCC and PLCC (×100), plus the four-benchmark mean per task.
 - Ground-truth files are stored under `benchmark/VR/`.
+- **Evaluation manifest.** `--json_path` / `--img_root` point the evaluator at the exact manifest that was scored. Every run writes one JSONL per rank containing the manifest entry, the raw model output, the mapped score, and the full completion, and `*.metrics.json` records the manifest size, reference count, and `coverage_ok`. The checked-in KADID manifest covers 16 of the 81 reference images (2,000 of the 10,125 images); reproducing the Table 1 numbers requires the complete KADID-10k manifest, and `--strict_coverage` aborts when the manifest is incomplete. Ground-truth scores use a fixed per-dataset scale, model predictions are taken raw on the 1–100 scale (no value-dependent rescaling), and SRCC uses average ranks for ties.
 
 ---
 

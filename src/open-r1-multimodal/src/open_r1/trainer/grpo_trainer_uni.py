@@ -88,6 +88,7 @@ class RepeatRandomSampler(Sampler):
         batch_size: int = 1,
         repeat_count: int = 1,
         seed: Optional[int] = None,
+        task_sizes: Optional[tuple] = None,
     ):
         self.data_source = data_source
         self.mini_repeat_count = mini_repeat_count
@@ -95,12 +96,37 @@ class RepeatRandomSampler(Sampler):
         self.repeat_count = repeat_count
         self.num_samples = len(data_source)
         self.seed = seed
+        self.task_sizes = task_sizes
         self.generator = torch.Generator()
         if seed is not None:
             self.generator.manual_seed(seed)
 
+    def _permuted_indexes(self):
+        if not self.task_sizes:
+            return torch.randperm(self.num_samples, generator=self.generator).tolist()
+
+        # Interleave the two task shards so that consecutive generation
+        # batches contain a fixed 1:1 mix (4 IQA + 4 IAA prompts in the paper's
+        # 8-prompt generation batch).  Without this, the 4:4 composition would
+        # only hold on average and some batches would contain a single task.
+        n_iqa, n_iaa = int(self.task_sizes[0]), int(self.task_sizes[1])
+        iqa = torch.randperm(n_iqa, generator=self.generator).tolist()
+        iaa = (torch.randperm(n_iaa, generator=self.generator) + n_iqa).tolist()
+        indexes = []
+        i = j = 0
+        take_iqa = True
+        while i < len(iqa) or j < len(iaa):
+            if (take_iqa and i < len(iqa)) or j >= len(iaa):
+                indexes.append(iqa[i])
+                i += 1
+            else:
+                indexes.append(iaa[j])
+                j += 1
+            take_iqa = not take_iqa
+        return indexes
+
     def __iter__(self):
-        indexes = torch.randperm(self.num_samples, generator=self.generator).tolist()
+        indexes = self._permuted_indexes()
         indexes = [indexes[i : i + self.batch_size] for i in range(0, len(indexes), self.batch_size)]
         indexes = [chunk for chunk in indexes if len(chunk) == self.batch_size]
 
@@ -347,6 +373,24 @@ class Qwen2VLGRPOTrainerUni(Trainer):
         )
         self.beta = args.beta
         self.epsilon = args.epsilon
+
+        # Task-balanced aggregation (paper Eq. 10)
+        self.task_aggregation = getattr(args, "task_aggregation", "task_balanced")
+        self.task_alpha = float(getattr(args, "task_alpha", 0.5))
+        self.task_beta = float(getattr(args, "task_beta", 0.5))
+        if self.task_aggregation not in ("task_balanced", "token", "completion"):
+            raise ValueError(
+                "task_aggregation must be one of 'task_balanced', 'token', 'completion', "
+                f"got {self.task_aggregation!r}"
+            )
+        if self.task_aggregation == "task_balanced":
+            if self.task_alpha <= 0 or self.task_beta <= 0:
+                raise ValueError("task_alpha and task_beta must be positive")
+            if abs(self.task_alpha + self.task_beta - 1.0) > 1e-6:
+                raise ValueError(
+                    "task_alpha + task_beta must equal 1 for task-balanced aggregation, "
+                    f"got {self.task_alpha} + {self.task_beta}"
+                )
 
         # Multi-step
         self.num_iterations = args.num_iterations  # = 𝜇 in the GRPO paper
@@ -715,6 +759,7 @@ class Qwen2VLGRPOTrainerUni(Trainer):
             "old_per_token_logps": old_per_token_logps,
             "ref_per_token_logps": ref_per_token_logps,
             "advantages": advantages,
+            "tasks": tasks,
             "pixel_values": pixel_values,
             "image_grid_thw": image_grid_thw
         }
@@ -771,7 +816,7 @@ class Qwen2VLGRPOTrainerUni(Trainer):
             self._metrics["kl"].append(self.accelerator.gather_for_metrics(mean_kl).mean().item())
 
         # Compute final loss
-        loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1)).mean()
+        loss = self._aggregate_loss(per_token_loss, completion_mask, inputs.get("tasks"))
 
         # Log clip ratio
         is_clipped = (per_token_loss1 < per_token_loss2).float()
@@ -779,6 +824,84 @@ class Qwen2VLGRPOTrainerUni(Trainer):
         self._metrics["clip_ratio"].append(self.accelerator.gather_for_metrics(clip_ratio).mean().item())
 
         return loss
+
+    @staticmethod
+    def _task_kind(task) -> str:
+        name = str(task).lower()
+        if "iaa" in name or "aesth" in name:
+            return "A"
+        if "iqa" in name or "quality" in name:
+            return "Q"
+        raise ValueError(
+            f"Cannot infer task type from task label {task!r}; expected an IQA or IAA task."
+        )
+
+    def _reduce_sum(self, tensor):
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            out = tensor.clone()
+            torch.distributed.all_reduce(out, op=torch.distributed.ReduceOp.SUM)
+            return out
+        return tensor
+
+    def _aggregate_loss(self, per_token_loss, completion_mask, tasks):
+        """Aggregate the per-token GRPO objective over tasks.
+
+        Modes (``--task_aggregation``):
+          * ``task_balanced``: alpha * L_Q/N_Q + beta * L_A/N_A (paper Eq. 10);
+          * ``token``: (L_Q + L_A) / (N_Q + N_A), the global token mean of
+            Eq. 7 that implicitly weights each task by its token share;
+          * ``completion``: legacy per-completion mean, i.e. average token
+            losses inside each completion and then average completions.
+
+        Token counts are summed across data-parallel processes before
+        normalization so that N_Q and N_A cover the whole generation batch.
+        Each rank contributes the loss of its own tokens; multiplying by the
+        number of processes compensates for the gradient averaging performed
+        by DDP/DeepSpeed, so the effective objective is the batch objective
+        and not the mean of per-rank objectives.
+        """
+        if tasks is None or self.task_aggregation == "completion":
+            return (
+                (per_token_loss * completion_mask).sum(dim=1)
+                / completion_mask.sum(dim=1)
+            ).mean()
+
+        masked_loss = per_token_loss * completion_mask
+        n_tokens = completion_mask.sum(dim=1).to(masked_loss.dtype)
+        device = masked_loss.device
+
+        kinds = [self._task_kind(t) for t in tasks]
+        is_q = torch.tensor([k == "Q" for k in kinds], device=device, dtype=torch.bool)
+        is_a = torch.tensor([k == "A" for k in kinds], device=device, dtype=torch.bool)
+
+        zero = masked_loss.new_zeros(())
+        l_q = masked_loss[is_q].sum() if is_q.any() else zero
+        n_q = n_tokens[is_q].sum() if is_q.any() else zero
+        l_a = masked_loss[is_a].sum() if is_a.any() else zero
+        n_a = n_tokens[is_a].sum() if is_a.any() else zero
+
+        # Only the token counts are reduced: the losses must stay local so
+        # that gradients flow through this process's tokens.
+        n_q_global, n_a_global = self._reduce_sum(torch.stack([n_q, n_a])).unbind()
+        total_tokens = n_q_global + n_a_global
+        if total_tokens > 0:
+            share_a = (n_a_global / total_tokens).item()
+            self._metrics["task_token_share/iaa"].append(share_a)
+            self._metrics["task_token_share/iqa"].append(1.0 - share_a)
+
+        world = float(self.accelerator.num_processes)
+
+        if self.task_aggregation == "token":
+            if total_tokens <= 0:
+                return zero
+            return world * (l_q + l_a) / total_tokens
+
+        loss = masked_loss.new_zeros(())
+        if n_q_global > 0:
+            loss = loss + self.task_alpha * l_q / n_q_global
+        if n_a_global > 0:
+            loss = loss + self.task_beta * l_a / n_a_global
+        return world * loss
 
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
         metrics = {key: sum(val) / len(val) for key, val in self._metrics.items()}  # average the metrics
@@ -861,6 +984,7 @@ class Qwen2VLGRPOTrainerUni(Trainer):
             batch_size=effective_batch_size // self.num_generations,
             repeat_count=self.num_iterations,
             seed=self.args.seed,
+            task_sizes=getattr(self.train_dataset, "task_sizes", None),
         )
 
     def _get_eval_sampler(self, eval_dataset) -> Sampler:

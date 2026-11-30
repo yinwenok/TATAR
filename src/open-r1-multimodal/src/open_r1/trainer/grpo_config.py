@@ -238,6 +238,22 @@ class GRPOConfig(TrainingArguments):
             "training speed."
         },
     )
+    task_aggregation: str = field(
+        default="task_balanced",
+        metadata={
+            "help": "How the GRPO objective is aggregated over tasks. 'task_balanced' averages token losses within "
+            "each task and combines them with task_alpha/task_beta (TATAR, Eq. 10); 'token' uses the global batch "
+            "token mean (L_Q + L_A) / (N_Q + N_A) (Eq. 7); 'completion' reproduces the legacy per-completion mean."
+        },
+    )
+    task_alpha: float = field(
+        default=0.5,
+        metadata={"help": "Objective weight alpha for IQA in 'task_balanced' aggregation."},
+    )
+    task_beta: float = field(
+        default=0.5,
+        metadata={"help": "Objective weight beta for IAA in 'task_balanced' aggregation."},
+    )
     num_iterations: int = field(
         default=1,
         metadata={"help": "Number of iterations per batch (denoted as μ in the algorithm)."},

@@ -5,6 +5,7 @@
 # - Mixes tasks via interleave_datasets (ratio controlled)
 # - Rewrites <answer> to 0-100 scale (IMPORTANT)
 # - Assistant-only loss (mask system+user prompt tokens), mask pad + image tokens in labels
+# - Sequence-averaged loss (paper Eq. 1): normalize inside each completion, then average samples
 # - Uses AutoProcessor(min_pixels/max_pixels) like GRPO processing_class setup
 
 import os
@@ -32,10 +33,11 @@ from trl.data_utils import maybe_apply_chat_template
 # =========================================================
 SYSTEM_PROMPT = (
     "A conversation between User and Assistant. The user asks a question, and the Assistant solves it.\n"
-    "The Assistant may include optional reasoning inside <think>...</think> (it may be brief or detailed).\n"
+    "The Assistant reasons inside <think>...</think> before answering "
+    "(briefly for quality questions, in detail for aesthetic ones).\n"
     "The final answer MUST be provided inside <answer>...</answer>.\n"
     "Inside <answer>, output ONLY a single numeric rating (a float), with no extra text.\n"
-    "If <think> is present, it must appear before <answer>."
+    "The <think> field must appear before <answer>."
 )
 
 IQA_PROMPT = (
@@ -43,7 +45,7 @@ IQA_PROMPT = (
     "What is your overall rating on the quality of the given picture?\n"
     "The rating should be a float between 0 and 100, rounded to two decimal places, "
     "with 0 representing very poor quality and 100 representing excellent quality.\n"
-    "You may answer briefly without detailed reasoning.\n"
+    "Keep the reasoning brief and grounded in visible distortions.\n"
     "In <answer>, output ONLY the numeric score (e.g., 73.42)."
 )
 
@@ -125,6 +127,39 @@ def build_messages(task: str, cot: str) -> List[Dict[str, Any]]:
         {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]},
         {"role": "assistant", "content": [{"type": "text", "text": cot}]},
     ]
+
+
+class SequenceAveragedSFTTrainer(SFTTrainer):
+    """SFT with the sequence-averaged loss of the paper, Eq. (1).
+
+    The default causal-LM loss averages over all completion tokens in the
+    batch, so deliberative aesthetic responses receive more weight than
+    concise quality ones.  Eq. (1) normalizes inside each completion first and
+    then averages samples, giving every sample equal weight regardless of its
+    length.
+    """
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if return_outputs:
+            raise ValueError("SequenceAveragedSFTTrainer does not support return_outputs")
+
+        labels = inputs["labels"]
+        model_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+        outputs = model(**model_inputs)
+        logits = outputs.logits
+
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_labels = labels[:, 1:].contiguous()
+        token_loss = torch.nn.functional.cross_entropy(
+            shift_logits.view(-1, shift_logits.size(-1)),
+            shift_labels.view(-1),
+            reduction="none",
+            ignore_index=-100,
+        ).view_as(shift_labels)
+
+        mask = (shift_labels != -100).to(token_loss.dtype)
+        per_sequence = (token_loss * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+        return per_sequence.mean()
 
 
 # =========================================================
@@ -285,7 +320,7 @@ def main(script_args: SFTScriptArguments, training_args: SFTConfig, model_args: 
 
     collate_fn = make_collate_fn(processor)
 
-    trainer = SFTTrainer(
+    trainer = SequenceAveragedSFTTrainer(
         model=model,
         args=training_args,
         train_dataset=train_dataset,

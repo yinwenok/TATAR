@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import os
-import re
 from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
@@ -22,6 +21,17 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from open_r1.trainer import Qwen2VLGRPOTrainerUni, GRPOConfig
+from open_r1.task_rewards import (
+    gaussian_score_reward,
+    gaussian_width,
+    is_valid_completion,
+    local_group_ids,
+    pairwise_rank_rewards,
+    parse_rating_from_completion,
+    reward_stride,
+    task_enabled,
+    task_kind,
+)
 from trl import ModelConfig, ScriptArguments, TrlParser, get_peft_config
 import yaml
 import json
@@ -96,8 +106,56 @@ class GRPOScriptArguments(ScriptArguments):
         metadata={"help": "Root directory of the image"},
     )
     score_reward_threshold: Optional[float] = field(
-        default=10.0,
-        metadata={"help": "Threshold for score reward on 0-100 scale"},
+        default=8.75,
+        metadata={"help": "Tolerance margin tau_tol (1-100 scale) of the Gaussian score reward"},
+    )
+    gaussian_eta: Optional[float] = field(
+        default=0.5,
+        metadata={"help": "Minimum reward eta at an error of tau_tol (Eq. 8)"},
+    )
+    gaussian_c: Optional[float] = field(
+        default=1.0,
+        metadata={"help": "Scale c applied to the annotation dispersion in Eq. 8"},
+    )
+    rating_std_scale: Optional[float] = field(
+        default=25.0,
+        metadata={
+            "help": "Converts the normalized KonIQ rating std (1-5 scale) to the 1-100 scale; "
+            "100/(5-1)=25 by default"
+        },
+    )
+    gaussian_floor_width: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Override the Gaussian tolerance floor omega_0 (e.g. 15.0 to match tau_a in "
+            "the reward-scale control); by default it follows from tau_tol and eta"
+        },
+    )
+    tau_a: Optional[float] = field(
+        default=15.0,
+        metadata={"help": "Bradley-Terry scale tau_a for the pairwise ranking reward (Eq. 9)"},
+    )
+    rank_eps_p: Optional[float] = field(
+        default=1e-3,
+        metadata={"help": "Probability clipping epsilon for the KL-based ranking reward"},
+    )
+    rank_weight_threshold: Optional[float] = field(
+        default=1e-6,
+        metadata={"help": "Partner weight threshold below which the ranking term is held constant"},
+    )
+    gaussian_tasks: Optional[str] = field(
+        default="iqa",
+        metadata={
+            "help": "Tasks that receive the Gaussian score reward, comma separated "
+            "(default 'iqa'; use 'iqa,iaa' for the Gaussian-only control)"
+        },
+    )
+    rank_tasks: Optional[str] = field(
+        default="iaa",
+        metadata={
+            "help": "Tasks that receive the pairwise ranking reward, comma separated "
+            "(default 'iaa'; use 'iqa,iaa' or '' for the rank-only control)"
+        },
     )
     dataset_iaa: Optional[str] = field(
         default=None,
@@ -115,10 +173,11 @@ _GLOBAL_SCRIPT_ARGS: Optional[GRPOScriptArguments] = None
 # ----------------------- Prompts (UPDATED: <answer> outputs a single number) -----------------------
 SYSTEM_PROMPT = (
     "A conversation between User and Assistant. The user asks a question, and the Assistant solves it.\n"
-    "The Assistant may include optional reasoning inside <think>...</think> (it may be brief or detailed).\n"
+    "The Assistant reasons inside <think>...</think> before answering "
+    "(briefly for quality questions, in detail for aesthetic ones).\n"
     "The final answer MUST be provided inside <answer>...</answer>.\n"
     "Inside <answer>, output ONLY a single numeric rating (a float), with no extra text.\n"
-    "If <think> is present, it must appear before <answer>."
+    "The <think> field must appear before <answer>."
 )
 
 IQA_QUESTION_PROMPT = (
@@ -126,7 +185,7 @@ IQA_QUESTION_PROMPT = (
     "What is your overall rating on the quality of the given picture?\n"
     "The rating should be a float between 0 and 100, rounded to two decimal places, "
     "with 0 representing very poor quality and 100 representing excellent quality.\n"
-    "You may answer briefly without detailed reasoning.\n"
+    "Keep the reasoning brief and grounded in visible distortions.\n"
     "In <answer>, output ONLY the numeric score (e.g., 73.42)."
 )
 
@@ -167,44 +226,9 @@ def gt_to_100(task: str, gt):
         return max(0.0, min(100.0, x))
 
 
-# ----------------------- Parsing (UPDATED: parse number directly) -----------------------
-_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
-
-def parse_rating_from_completion(content: str) -> Optional[float]:
-    """
-    Extract rating from <answer>...</answer> as a single number.
-    - Tolerates whitespace/newlines.
-    - Rejects if <answer> contains multiple numbers or non-numeric junk (beyond whitespace).
-    Returns float or None.
-    """
-    if not isinstance(content, str):
-        return None
-
-    m = re.search(r"<answer>(.*?)</answer>", content, re.DOTALL | re.IGNORECASE)
-    if not m:
-        return None
-
-    ans = m.group(1).strip()
-
-    # Strip common code fences if present (some models still do this)
-    ans = re.sub(r"^```(?:text)?\s*", "", ans, flags=re.IGNORECASE).strip()
-    ans = re.sub(r"\s*```$", "", ans).strip()
-
-    # Must be (essentially) a single number
-    nums = _NUM_RE.findall(ans)
-    if len(nums) != 1:
-        return None
-
-    # Ensure the answer string doesn't contain other non-space characters besides the number
-    # (e.g., "73.42 points" should be rejected)
-    ans_clean = _NUM_RE.sub("", ans).strip()
-    if ans_clean != "":
-        return None
-
-    try:
-        return float(nums[0])
-    except Exception:
-        return None
+# ----------------------- Parsing (see open_r1.task_rewards) -----------------------
+# parse_rating_from_completion / is_valid_completion live in open_r1.task_rewards
+# so that the reward math and the format checks can be unit-tested without torch.
 
 
 class LazySupervisedDataset(Dataset):
@@ -269,6 +293,13 @@ class LazySupervisedDataset(Dataset):
     def __len__(self):
         return self.total_len
 
+    @property
+    def task_sizes(self):
+        """(n_iqa, n_iaa) for the task-interleaved sampler, or None."""
+        if self.iqa_samples and self.iaa_samples:
+            return (len(self.iqa_samples), len(self.iaa_samples))
+        return None
+
     def __getitem__(self, index):
         if self.iqa_samples and self.iaa_samples:
             if index < len(self.iqa_samples):
@@ -331,9 +362,23 @@ class LazySupervisedDataset(Dataset):
         if image is None:
             raise RuntimeError(f"Failed to load image after {max_retry} retries. Last path: {image_path}")
 
+        # Standard deviation of the individual human ratings behind the mean
+        # opinion score (KonIQ only), mapped to the same 1-100 scale as the
+        # target.  It sets the width of the Gaussian score reward; ArtiMuse has
+        # no such annotation, so the reward falls back to the tolerance floor.
+        rating_std = None
+        if chosen_task == "iqa_score":
+            raw_std = example.get("std_norm", example.get("std"))
+            if raw_std is not None:
+                try:
+                    rating_std = float(raw_std) * float(self.script_args.rating_std_scale)
+                except (TypeError, ValueError):
+                    rating_std = None
+
         sample["image"] = image
         sample["image_path"] = image_path
         sample["solution"] = solution_100
+        sample["rating_std"] = rating_std
 
         sample["prompt"] = [
             {"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
@@ -393,175 +438,179 @@ def score_reward_old(completions, solution, task, image_path, **kwargs):
     return rewards
 
 
-# ----------------------- Rewards (Gaussian soft accuracy + hard length constraints) -----------------------
-def score_reward(completions, solution, task, image_path, **kwargs):
-    contents = [c[0]["content"] for c in completions]
-    rewards = []
+# ----------------------- Rewards (paper Eq. 8-10) -----------------------
+def _dist_all_gather(obj):
+    """Concatenate ``obj`` from every data-parallel process.
 
-    num_gen = len(task) // len(contents)
-    tasks = task[::num_gen]
-    gts   = solution[::num_gen]
-
-    # threshold：你原来的误差阈值（5/10之类）
-    # target：当误差=threshold 时，希望reward大概是多少（0.5最常用）
-    # alpha：自适应强度，越大越“宽容”（误差越大，sigma_dyn越大，reward下降越慢）
-    target = 0.5
-    alpha_iqa = 0.8
-    alpha_iaa = 2.0
-
-    # length hard constraint
-    iqa_max_words = 65
-    iaa_min_words = 125
-
-    # task scaling
-    iqa_scale = 1.0
-    iaa_scale = 1.5
-
-    # per-task threshold（也可以都用一个）
-    thr_iqa = float((_GLOBAL_SCRIPT_ARGS.score_reward_threshold if _GLOBAL_SCRIPT_ARGS else 10.0))
-    thr_iaa = float((_GLOBAL_SCRIPT_ARGS.score_reward_threshold if _GLOBAL_SCRIPT_ARGS else 10.0))
-
-    # 把 threshold 映射成 sigma0，让 diff==threshold 时 reward==target
-    # sigma0 = threshold / sqrt(-2 ln(target))
-    def sigma0_from_thr(thr):
-        return thr / math.sqrt(-2.0 * math.log(target))
-
-    sigma0_iqa = sigma0_from_thr(thr_iqa)
-    sigma0_iaa = sigma0_from_thr(thr_iaa)
-
-    for t, content, gt in zip(tasks, contents, gts):
-        pred = parse_rating_from_completion(content)
-        if pred is None or gt is None:
-            rewards.append(0.0)
-            continue
-
-        pred = float(pred)
-        gt   = float(gt)
-        pred = max(0.0, min(100.0, pred))
-        gt   = max(0.0, min(100.0, gt))
-        diff = abs(pred - gt)
-
-        task_name = str(t).lower()
-        is_iqa = ("iqa" in task_name)
-        is_iaa = ("iaa" in task_name)
-
-        # 1) 选任务参数
-        if is_iqa:
-            sigma0 = sigma0_iqa
-            alpha = alpha_iqa
-        else:
-            sigma0 = sigma0_iaa
-            alpha = alpha_iaa
-
-        # 2) 自适应 sigma：sigma_dyn = sigma0 * (1 + alpha * diff/100)
-        sigma_dyn = sigma0 * (1.0 + alpha * diff / 100.0)
-
-        # 3) 高斯软奖励：exp(-diff^2 / (2*sigma_dyn^2))
-        r = math.exp(-(diff * diff) / (2.0 * sigma_dyn * sigma_dyn))
-
-        # 4) 长度硬惩罚（有reward才检查）
-        if r > 0.0:
-            words = len(content.split())
-            if is_iqa and words > iqa_max_words:
-                r = 0.0
-            if is_iaa and words < iaa_min_words:
-                r = 0.0
-
-        # 5) 任务缩放（IAA更重要的话乘大点）
-        if r > 0.0:
-            r = r * (iqa_scale if is_iqa else iaa_scale)
-            r = min(1.0, r)
-
-        rewards.append(float(r))
-
-    return rewards
-
-# ----------------------- NEW: IAA Rank reward (continuous soft preference) -----------------------
-def rank_reward(completions, solution, task, image_path, **kwargs):
+    Ranking partners are the other images in the generation batch, which spans
+    all processes: the trainer gives each process one prompt with G
+    completions.  Falls back to the local list when training single-process.
     """
-    只对 IAA 样本给 rank 奖励（IQA 返回 0）。
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world = torch.distributed.get_world_size()
+        parts = [None for _ in range(world)]
+        torch.distributed.all_gather_object(parts, obj)
+        merged = []
+        for part in parts:
+            merged.extend(part)
+        return merged
+    return list(obj)
 
-    核心思想：IAA 主观，不要把 “5.2 > 5.1” 当成绝对胜负。
-    所以把 GT 分数差映射成“软偏好概率”，再让模型输出的分数差去拟合它。
 
-    对 batch 中 IAA 样本集合：
-      GT软偏好:   p_gt(i>j) = sigmoid((gt_i - gt_j)/tau)
-      预测软偏好: p_pr(i>j) = sigmoid((pr_i - pr_j)/tau)
+def score_reward(completions, solution, task, image_path, rating_std=None, **kwargs):
+    """Gaussian score reward, Eq. (8).
 
-      Pair loss = BCE(p_gt, p_pr)
-      难对(差值小)权重大: w_ij = exp(-|gt_i-gt_j|/m)
-
-      对每个 i:
-        mean_loss_i = sum_j w_ij * BCE / sum_j w_ij
-        reward_i = 1 - mean_loss_i / max_bce
+    The width is set by the dispersion of the human ratings behind the target
+    (``rating_std``), never by the prediction error.  Tasks not listed in
+    ``--gaussian_tasks`` receive 0 here; by default aesthetics are scored by
+    the pairwise ranking reward instead.
     """
     contents = [c[0]["content"] for c in completions]
-    rewards = [0.0 for _ in contents]
-
-    num_gen = len(task) // len(contents)
-    tasks = task[::num_gen]
-    gts   = solution[::num_gen]
-
-    # ====== 超参（尽量少）======
-    tau = 0.08      # soft preference 温度（0-1尺度）
-    m   = 0.12      # hard-pair 权重温度（0-1尺度）
-    eps = 1e-4      # BCE 稳定
-    rank_scale = 1.0
-
-    # 解析预测分数，并归一化到 0..1
-    preds = []
-    for content in contents:
-        p = parse_rating_from_completion(content)
-        preds.append(None if p is None else max(0.0, min(1.0, float(p) / 100.0)))
-
-    # 收集 IAA index
-    iaa_idx = []
-    for i, t in enumerate(tasks):
-        tn = str(t).lower()
-        if ("iaa" in tn) and (preds[i] is not None) and (gts[i] is not None):
-            iaa_idx.append(i)
-
-    if len(iaa_idx) < 2:
+    n = len(contents)
+    rewards = [0.0] * n
+    if n == 0:
         return rewards
 
-    def sigmoid(x):
-        return 1.0 / (1.0 + math.exp(-x))
+    args = _GLOBAL_SCRIPT_ARGS
+    tau_tol = float(args.score_reward_threshold if args is not None else 8.75)
+    eta = float(args.gaussian_eta if args is not None else 0.5)
+    c_disp = float(args.gaussian_c if args is not None else 1.0)
+    floor_override = args.gaussian_floor_width if args is not None else None
+    gaussian_tasks = args.gaussian_tasks if args is not None else "iqa"
 
-    def bce(p, q):
-        q = min(1.0 - eps, max(eps, q))
-        return -(p * math.log(q) + (1.0 - p) * math.log(1.0 - q))
+    tasks = reward_stride(task, n)
+    gts = reward_stride(solution, n)
+    stds = reward_stride(rating_std, n) if rating_std is not None else [None] * n
 
-    max_bce = -math.log(eps)  # 大致上界，用来归一化
-
-    # 对每个 IAA 样本 i 计算 reward_i
-    for ii in iaa_idx:
-        gt_i = float(gts[ii]) / 100.0  
-        pr_i = float(preds[ii])        
-
-        loss_sum = 0.0
-        w_sum = 0.0
-
-        for jj in iaa_idx:
-            if jj == ii:
-                continue
-            gt_j = float(gts[jj]) / 100.0  
-            pr_j = float(preds[jj])
-
-            p_gt = sigmoid((gt_i - gt_j) / tau)
-            p_pr = sigmoid((pr_i - pr_j) / tau) 
-
-            w = math.exp(-abs(gt_i - gt_j) / m) 
-
-            loss_sum += w * bce(p_gt, p_pr)
-            w_sum += w
-
-        mean_loss = loss_sum / w_sum
-        r = 1.0 - (mean_loss / max_bce)
-        r = max(0.0, min(1.0, r * rank_scale))
-
-        rewards[ii] = float(r)
+    for i, (content, t, gt, std) in enumerate(zip(contents, tasks, gts, stds)):
+        if not task_enabled(gaussian_tasks, t):
+            continue
+        if not is_valid_completion(content):
+            continue
+        pred = parse_rating_from_completion(content)
+        if pred is None or gt is None:
+            continue
+        pred = max(0.0, min(100.0, float(pred)))
+        gt = max(0.0, min(100.0, float(gt)))
+        width = gaussian_width(
+            std,
+            tau_tol=tau_tol,
+            eta=eta,
+            c=c_disp,
+            floor_override=floor_override,
+        )
+        rewards[i] = float(gaussian_score_reward(pred, gt, width))
 
     return rewards
+
+
+# ----------------------- Pairwise ranking reward (Eq. 9) -----------------------
+def rank_reward(completions, solution, task, image_path, **kwargs):
+    """KL-based pairwise ranking reward over in-batch images of the same task.
+
+    For each completion of image i and each partner image j in the generation
+    batch, the reward compares the predicted gap to j's mean valid score with
+    the Bradley-Terry target, and averages the Bernoulli KL divergences with
+    pair weights ``w_ij = |2 p_gt^ij - 1|``.  Near-ties therefore receive less
+    weight, as in the paper (the previous implementation did the opposite).
+    """
+    contents = [c[0]["content"] for c in completions]
+    n = len(contents)
+    rewards = [0.0] * n
+    if n == 0:
+        return rewards
+
+    args = _GLOBAL_SCRIPT_ARGS
+    tau_a = float(args.tau_a if args is not None else 15.0)
+    eps_p = float(args.rank_eps_p if args is not None else 1e-3)
+    weight_threshold = float(args.rank_weight_threshold if args is not None else 1e-6)
+    rank_tasks = args.rank_tasks if args is not None else "iaa"
+
+    stride = max(1, len(task) // n)
+    tasks = reward_stride(task, n)
+    gts = reward_stride(solution, n)
+    paths = reward_stride(image_path, n)
+
+    rank = 0
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        rank = torch.distributed.get_rank()
+
+    local_gids = local_group_ids(tasks, gts, paths, stride)
+    records = []
+    for i in range(n):
+        pred = parse_rating_from_completion(contents[i]) if is_valid_completion(contents[i]) else None
+        if pred is not None:
+            pred = float(pred)
+            if not math.isfinite(pred) or not (0.0 <= pred <= 100.0):
+                pred = None
+        kind = task_kind(tasks[i])
+        enabled = kind is not None and task_enabled(rank_tasks, tasks[i])
+        gid = None
+        if enabled and pred is not None and gts[i] is not None:
+            gid = (kind, rank, local_gids[i])
+        records.append(
+            {
+                "origin": rank,
+                "local_idx": i,
+                "gid": gid,
+                "gt": None if gts[i] is None else float(gts[i]),
+                "pred": pred,
+            }
+        )
+
+    # Partner construction uses the whole generation batch, independent of how
+    # it is sharded across processes.
+    gathered = _dist_all_gather(records)
+    global_rewards = [0.0] * len(gathered)
+
+    gids_by_kind = []
+    for rec in gathered:
+        gid = rec["gid"]
+        if gid is not None and gid[0] not in gids_by_kind:
+            gids_by_kind.append(gid[0])
+
+    for kind in gids_by_kind:
+        seen = []
+        for rec in gathered:
+            gid = rec["gid"]
+            if gid is None or gid[0] != kind:
+                continue
+            if gid not in seen:
+                seen.append(gid)
+        if not seen:
+            continue
+
+        slot_map = {gid: [] for gid in seen}
+        groups = {gid: {"gt": None, "preds": []} for gid in seen}
+        for idx, rec in enumerate(gathered):
+            gid = rec["gid"]
+            if gid is None or gid[0] != kind:
+                continue
+            slot_map[gid].append(idx)
+            groups[gid]["preds"].append(rec["pred"])
+            if groups[gid]["gt"] is None and rec["gt"] is not None:
+                groups[gid]["gt"] = rec["gt"]
+
+        valid_keys = [gid for gid in seen if groups[gid]["gt"] is not None]
+        if not valid_keys:
+            continue
+        valid_groups = [groups[gid] for gid in valid_keys]
+        group_rewards = pairwise_rank_rewards(
+            valid_groups,
+            tau_a=tau_a,
+            eps_p=eps_p,
+            weight_threshold=weight_threshold,
+        )
+        for pos, gid in enumerate(valid_keys):
+            for slot, rec_idx in enumerate(slot_map[gid]):
+                global_rewards[rec_idx] = group_rewards[pos][slot]
+
+    for rec_idx, rec in enumerate(gathered):
+        if rec["origin"] == rank:
+            rewards[rec["local_idx"]] = float(global_rewards[rec_idx])
+
+    return rewards
+
 # ----------------------- NEW: IAA completion-level rank reward -----------------------
 def rank_reward_thurstone(completions, solution, task, image_path, **kwargs):
     """
@@ -732,18 +781,21 @@ def rank_reward_thurstone(completions, solution, task, image_path, **kwargs):
 
 
 def format_reward(completions, **kwargs):
-    """
-    Format reward:
-      - Must contain <answer>...</answer>
-      - Inside <answer> must be ONLY a single float (optionally with leading/trailing whitespace/newlines)
-      - <think> is optional
+    """Shared format reward R_fmt in {0, 1}.
+
+    Equals 1 only when the completion contains exactly one <answer> field with
+    a single parsable in-range score.  <think> is optional, but when present it
+    must occur exactly once and before the answer.
     """
     rewards = []
-    
+
     for completion in completions:
         content = completion[0]["content"]
-        pred = parse_rating_from_completion(content)
-        rewards.append(1.0 if pred is not None else 0.0)
+        try:
+            reward = 1.0 if is_valid_completion(content) else 0.0
+        except Exception:
+            reward = 0.0
+        rewards.append(reward)
     return rewards
 
 
@@ -756,7 +808,23 @@ reward_funcs_registry = {
 
 def main(script_args, training_args, model_args):
     global _GLOBAL_SCRIPT_ARGS
-    _GLOBAL_SCRIPT_ARGS = script_args  # make threshold available to reward funcs
+    _GLOBAL_SCRIPT_ARGS = script_args  # make reward hyperparameters available to reward funcs
+
+    print(
+        "reward forms: Gaussian for "
+        f"[{script_args.gaussian_tasks}], ranking for [{script_args.rank_tasks}]"
+    )
+    overlap = [
+        kind
+        for kind in ("iqa", "iaa")
+        if task_enabled(script_args.gaussian_tasks, kind)
+        and task_enabled(script_args.rank_tasks, kind)
+    ]
+    if overlap:
+        print(
+            "[WARN] Both reward forms are enabled for: "
+            f"{', '.join(overlap)}. TATAR assigns exactly one scoring reward per task."
+        )
 
     reward_funcs = [reward_funcs_registry[func] for func in script_args.reward_funcs]
     print("reward_funcs:", reward_funcs)

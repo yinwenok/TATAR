@@ -73,11 +73,42 @@ torchrun --nproc_per_node=${nproc_per_node} \
     --report_to wandb \
     --gradient_checkpointing true \
     --attn_implementation flash_attention_2 \
-    --num_train_epochs 3 \
+    --num_train_epochs 2 \
     --run_name $RUN_NAME \
     --save_steps 100 \
     --save_only_model true \
     --score_reward_threshold 8.75 \
+    --gaussian_eta 0.5 \
+    --gaussian_c 1.0 \
+    --rating_std_scale 25.0 \
+    --gaussian_tasks iqa \
+    --tau_a 15.0 \
+    --rank_eps_p 0.001 \
+    --rank_tasks iaa \
+    --task_aggregation task_balanced \
+    --task_alpha 0.5 \
+    --task_beta 0.5 \
+    --max_completion_length 1024 \
     --beta 0.001 \
     --max_pixels 1572864
+
+# ---------------------------------------------------------------------------
+# Controlled ablations required by the paper (same data, backbone, schedule,
+# matched seeds; see README "Are Shared Settings Neutral?").
+#
+#   Gaussian-only for both tasks (IAA falls back to the 7.4 tolerance floor):
+#     --gaussian_tasks iqa,iaa --rank_tasks "" --score_reward_threshold 8.75
+#   Rank-only for both tasks:
+#     --gaussian_tasks "" --rank_tasks iqa,iaa --tau_a 15.0
+#   Global token mean instead of task-balanced aggregation:
+#     --task_aggregation token
+#
+# Because the annotation dispersion is unavailable for ArtiMuse-10K, sweeping
+# --score_reward_threshold (Gaussian width floor) and --tau_a (ranking scale)
+# over the same validation budget is the minimal check that the observed
+# reward preference is not an artifact of the two default scales (8.75/0.5 ->
+# 7.4 vs. 15.0).  To compare both reward forms at one scale, pin the Gaussian
+# floor to the ranking scale:
+#     --gaussian_tasks iqa,iaa --rank_tasks "" --gaussian_floor_width 15.0 --tau_a 15.0
+# ---------------------------------------------------------------------------
 
